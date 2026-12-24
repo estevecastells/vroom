@@ -31,6 +31,15 @@ The app is not notarized. If you download the zip instead, macOS may refuse to o
 The Windows app is new and still being tested on real PCs: see <a href="crates/vroom-win/README.md">what works so far</a>. Until the next release, the Windows download has only the <code>vroom</code> command-line tool.
 </sub></div>
 
+### Homebrew
+
+```sh
+brew tap estevecastells/tap
+brew install --cask --no-quarantine estevecastells/tap/vroom
+# Optional CLI:
+brew install estevecastells/tap/vroom-cli
+```
+
 ## Vroom vs. Loom
 
 Measured on the same Mac (M5 Pro, 64 GB, macOS 26.6), Loom desktop 0.382.0 against Vroom 0.1.0, both open and not recording, measured one to two minutes after launch. Memory is the sum over every process of the app (physical footprint, as Activity Monitor shows it); CPU is the average over 60 seconds, from the processes' cumulative CPU time.
@@ -171,6 +180,8 @@ Pull requests are welcome. The test suite has to pass locally before you push (`
 - **[MacFanOptimizer](https://github.com/estevecastells/macfanoptimizer)** — Automatic, temperature-driven fan control for Apple Silicon MacBooks (Macs Fan Control alternative)
 - **[WebcamBright](https://github.com/estevecastells/webcam-bright)** — Auto exposure for your face instead of the window behind you on USB webcams
 - **[MacDetour](https://github.com/estevecastells/macdetour)** — Menu bar switch that routes only blocked IPs through your own SSH tunnel
+
+Install any of these via Homebrew: `brew tap estevecastells/tap` ([homebrew-tap](https://github.com/estevecastells/homebrew-tap)).
 
 ## License
 
