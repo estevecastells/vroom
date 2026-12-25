@@ -160,31 +160,50 @@ fn transcribe(ctx: &Ctx, id: &str, tools: &Tools, language: &str, mut progress: 
 fn shorten_cues(vtt: &str, duration: f64) -> String {
     const MAX: usize = 84;
     let mut out = String::from("WEBVTT\n");
-    for block in vtt.split("\n\n") {
-        let mut lines = block.lines();
-        let Some((start, end)) = lines.next().and_then(|l| l.split_once(" --> ")) else { continue };
+    let normalized = vtt.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    for block in normalized.split("\n\n") {
+        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(first) = lines.next() else { continue };
+        let is_header =
+            |tag: &str| first == tag || first.strip_prefix(tag).is_some_and(|r| r.starts_with(char::is_whitespace));
+        if is_header("WEBVTT") || is_header("NOTE") || is_header("STYLE") {
+            continue;
+        }
+        // WebVTT cues may carry an optional identifier line before the timing line.
+        let timing = if first.contains(" --> ") {
+            first
+        } else {
+            match lines.next() {
+                Some(line) if line.contains(" --> ") => line,
+                _ => continue,
+            }
+        };
+        let Some((start, rest)) = timing.split_once(" --> ") else { continue };
+        let end = rest.split_whitespace().next().unwrap_or("");
         let text = lines.collect::<Vec<_>>().join(" ");
         let (Some(t0), Some(t1)) = (parse_time(start), parse_time(end)) else { continue };
         // Whisper works in 30 s windows and can stamp past the end of the audio.
-        let t1 = t1.min(duration.max(t0));
+        let t1 = t1.max(t0).min(duration.max(t0));
         // As many cues as needed, each about the same length, so none is a stray word or two.
-        let n = text.len().div_ceil(MAX).max(1);
-        let target = text.len() / n;
+        let chars = text.chars().count();
+        let n = chars.div_ceil(MAX).max(1);
+        let target = chars / n;
         let mut chunks: Vec<String> = vec![];
         for word in text.split_whitespace() {
             let last = chunks.len() == n;
+            let wlen = word.chars().count();
             match chunks.last_mut() {
-                Some(c) if c.len() + 1 + word.len() <= MAX && (c.len() < target || last) => {
+                Some(c) if c.chars().count() + 1 + wlen <= MAX && (c.chars().count() < target || last) => {
                     c.push(' ');
                     c.push_str(word);
                 }
                 _ => chunks.push(word.to_string()),
             }
         }
-        let total: usize = chunks.iter().map(String::len).sum::<usize>().max(1);
+        let total: usize = chunks.iter().map(|c| c.chars().count()).sum::<usize>().max(1);
         let mut at = t0;
         for c in &chunks {
-            let next = at + (t1 - t0) * c.len() as f64 / total as f64;
+            let next = at + (t1 - t0) * c.chars().count() as f64 / total as f64;
             out.push_str(&format!("\n{} --> {}\n{c}\n", format_time(at), format_time(next)));
             at = next;
         }
@@ -195,9 +214,34 @@ fn shorten_cues(vtt: &str, duration: f64) -> String {
 /// The samples of the 16-bit mono WAV that ffmpeg wrote.
 fn read_wav(path: &Path) -> Result<Vec<i16>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let data =
-        bytes.windows(4).position(|w| w == b"data").map(|i| i + 8).ok_or_else(|| t("audio extraído no válido"))?;
-    Ok(bytes[data.min(bytes.len())..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect())
+    wav_samples(&bytes)
+}
+
+/// Walk RIFF/WAVE chunks to locate the `data` payload, ignoring metadata chunks
+/// (such as `LIST`/`INFO`) and any chunks that follow `data`.
+fn wav_samples(bytes: &[u8]) -> Result<Vec<i16>, String> {
+    if bytes.len() < 12 || !(bytes.starts_with(b"RIFF") || bytes.starts_with(b"RF64")) || &bytes[8..12] != b"WAVE" {
+        return Err(t("audio extraído no válido"));
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let start = pos + 8;
+        if id == b"data" {
+            let payload = if size == u32::MAX as usize {
+                &bytes[start..]
+            } else {
+                let end = start.saturating_add(size).min(bytes.len());
+                &bytes[start..end]
+            };
+            return Ok(payload.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect());
+        }
+        // RIFF chunks with an odd size are followed by a single pad byte.
+        let padded = size.checked_add(size & 1).ok_or_else(|| t("audio extraído no válido"))?;
+        pos = start.checked_add(padded).ok_or_else(|| t("audio extraído no válido"))?;
+    }
+    Err(t("audio extraído no válido"))
 }
 
 /// Seconds of 30 ms windows louder than -45 dBFS: speech, not room noise.
@@ -214,7 +258,11 @@ fn voiced_seconds(samples: &[i16]) -> f64 {
 fn parse_time(s: &str) -> Option<f64> {
     let mut secs = 0.0;
     for part in s.trim().split(':') {
-        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+        let value = part.parse::<f64>().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        secs = secs * 60.0 + value;
     }
     Some(secs)
 }
@@ -363,5 +411,70 @@ mod tests {
         assert_eq!(voiced_seconds(&vec![3i16; 16_000 * 5]), 0.0);
         let speech: Vec<i16> = (0..16_000).map(|i| ((i as f64 * 0.05).sin() * 8000.0) as i16).collect();
         assert!(voiced_seconds(&speech) > 0.9);
+    }
+
+    #[test]
+    fn handles_crlf_cue_ids_and_settings() {
+        let crlf = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:03.000\r\nHola mundo.\r\n\r\n00:00:03.500 --> 00:00:05.000\r\nSegunda línea.\r\n";
+        let short = shorten_cues(crlf, 60.0);
+        assert!(short.contains("00:00:01.000 --> 00:00:03.000\nHola mundo.\n"), "{short}");
+        assert!(short.contains("00:00:03.500 --> 00:00:05.000\nSegunda línea.\n"), "{short}");
+
+        let numbered = "\u{feff}WEBVTT\n\nNOTE 00:00:00.000 --> 00:00:01.000\nignored\n\n1\n00:00:01.000 --> 00:00:03.000 align:start\nPrimera.\n";
+        let short = shorten_cues(numbered, 60.0);
+        assert!(short.contains("00:00:01.000 --> 00:00:03.000\nPrimera.\n"), "{short}");
+        assert!(!short.contains("ignored"), "{short}");
+    }
+
+    #[test]
+    fn read_wav_skips_metadata_chunks_and_trailing_chunks() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&0u32.to_le_bytes()); // placeholder RIFF size
+        wav.extend_from_slice(b"WAVE");
+        // Minimal 16-byte PCM fmt chunk.
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0, 0x7d, 0, 0, 2, 0, 16, 0]);
+        // Odd-sized metadata chunk containing "data" at an odd byte offset, plus RIFF pad byte.
+        let meta = b"INFO database demos";
+        assert_eq!(meta.len() % 2, 1);
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        wav.extend_from_slice(meta);
+        // RIFF word-alignment padding after odd-sized chunk.
+        wav.push(0);
+        // Actual PCM data chunk: 1 second of quiet room noise (amplitude 3).
+        let expected = vec![3i16; 16_000];
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&((expected.len() * 2) as u32).to_le_bytes());
+        for s in &expected {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        // Trailing non-audio chunk that must not be read as samples.
+        wav.extend_from_slice(b"JUNK");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0x7f; 8]);
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!("vroom-test-wav-{}.wav", std::process::id()));
+        let _tmp = Temp(path.clone());
+        std::fs::write(&path, &wav).unwrap();
+
+        let samples = read_wav(&path).unwrap();
+        assert_eq!(samples, expected);
+        assert_eq!(voiced_seconds(&samples), 0.0);
+
+        // Unknown-length streaming WAV (`data` size = u32::MAX) reads to EOF.
+        let mut streaming = Vec::new();
+        streaming.extend_from_slice(b"RIFF\xff\xff\xff\xffWAVEdata\xff\xff\xff\xff");
+        streaming.extend_from_slice(&42i16.to_le_bytes());
+        streaming.extend_from_slice(&(-7i16).to_le_bytes());
+        assert_eq!(wav_samples(&streaming).unwrap(), vec![42, -7]);
+
+        // Non-WAV input and malformed headers return an error rather than panicking.
+        assert!(wav_samples(b"not a wav").is_err());
+        assert!(wav_samples(b"RIFF\x10\0\0\0WAVEJUNK\xff\xff\xff\xff").is_err());
     }
 }
