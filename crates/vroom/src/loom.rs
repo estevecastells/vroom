@@ -590,12 +590,12 @@ impl Loom {
             let input = |cmd: &mut std::process::Command, fmp4: bool, path: &Path| {
                 cmd.args(["-protocol_whitelist", "file", "-f", if fmp4 { "mp4" } else { "mpegts" }, "-i"]).arg(path);
             };
-            let fmp4 = self.concat_segments(&sign(master_url, &video_uri), &video_tmp)?;
+            let fmp4 = self.concat_segments(&sign(master_url, &video_uri)?, &video_tmp)?;
             let mut cmd = std::process::Command::new(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
             input(&mut cmd, fmp4, &video_tmp);
             if let Some(a) = &audio_uri {
-                let fmp4 = self.concat_segments(&sign(master_url, a), &audio_tmp)?;
+                let fmp4 = self.concat_segments(&sign(master_url, a)?, &audio_tmp)?;
                 input(&mut cmd, fmp4, &audio_tmp);
                 cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
             }
@@ -616,10 +616,11 @@ impl Loom {
     /// fragmented MP4 (an `#EXT-X-MAP` init segment) rather than MPEG-TS.
     fn concat_segments(&self, playlist_url: &str, dest: &Path) -> Result<bool, String> {
         let text = String::from_utf8_lossy(&self.get_bytes(playlist_url)?).into_owned();
-        if text.contains("#EXT-X-KEY") && !text.contains("METHOD=NONE") {
+        if is_encrypted_hls(&text) {
             return Err(t("vídeo HLS cifrado; no soportado"));
         }
-        let uris: Vec<String> = segment_uris(&text).iter().map(|uri| sign(playlist_url, uri)).collect();
+        let uris: Vec<String> =
+            segment_uris(&text).iter().map(|uri| sign(playlist_url, uri)).collect::<Result<_, _>>()?;
         self.fetch_into(&uris, dest)?;
         Ok(text.contains("#EXT-X-MAP"))
     }
@@ -637,14 +638,16 @@ impl Loom {
         let audio_tmp = dir.join("dash-audio.part");
         let out_tmp = dest.with_extension("dash.mp4");
         let result = (|| {
-            let urls = |rep: &dash::Rep| -> Vec<String> { rep.urls().iter().map(|u| sign(mpd_url, u)).collect() };
-            self.fetch_into(&urls(&video), &video_tmp)?;
+            let urls = |rep: &dash::Rep| -> Result<Vec<String>, String> {
+                rep.urls().iter().map(|u| sign(mpd_url, u)).collect()
+            };
+            self.fetch_into(&urls(&video)?, &video_tmp)?;
             let mut cmd = std::process::Command::new(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
             // Local files of a known container: ffmpeg must not guess or follow anything.
             cmd.args(["-protocol_whitelist", "file", "-f", video.demuxer(), "-i"]).arg(&video_tmp);
             if let Some(audio) = &audio {
-                self.fetch_into(&urls(audio), &audio_tmp)?;
+                self.fetch_into(&urls(audio)?, &audio_tmp)?;
                 cmd.args(["-protocol_whitelist", "file", "-f", audio.demuxer(), "-i"]).arg(&audio_tmp);
                 cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
             }
@@ -842,20 +845,20 @@ fn attr_raw<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     Some(line[start..].split(',').next()?.trim_matches('"'))
 }
 
-/// Resolve `uri` against `base` and carry `base`'s signature query along.
-fn sign(base: &str, uri: &str) -> String {
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        return uri.to_string();
+/// Whether an HLS media playlist declares any encrypted segment key.
+fn is_encrypted_hls(text: &str) -> bool {
+    text.lines().map(str::trim).any(|line| line.starts_with("#EXT-X-KEY:") && attr_raw(line, "METHOD") != Some("NONE"))
+}
+
+/// Resolve `uri` against `base` and carry `base`'s signature query along for
+/// same-origin URLs that do not carry their own query.
+fn sign(base: &str, uri: &str) -> Result<String, String> {
+    let base = url::Url::parse(base).map_err(|_| t("URL de Loom no válida"))?;
+    let mut resolved = base.join(uri).map_err(|_| t("URL de Loom no válida"))?;
+    if resolved.origin() == base.origin() && resolved.query().is_none() {
+        resolved.set_query(base.query());
     }
-    let (path, query) = base.split_once('?').unwrap_or((base, ""));
-    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or(path);
-    let (uri, own_query) = uri.split_once('?').unwrap_or((uri, ""));
-    let query = if own_query.is_empty() { query } else { own_query };
-    if query.is_empty() {
-        format!("{dir}/{uri}")
-    } else {
-        format!("{dir}/{uri}?{query}")
-    }
+    Ok(resolved.into())
 }
 
 #[cfg(test)]
@@ -874,12 +877,44 @@ mod tests {
     fn segments_keep_the_signature() {
         let playlist = "https://cdn.loom.com/sessions/x/1080/index.m3u8?Policy=p&Signature=s&Key-Pair-Id=k";
         assert_eq!(
-            sign(playlist, "seg0.ts"),
+            sign(playlist, "seg0.ts").unwrap(),
             "https://cdn.loom.com/sessions/x/1080/seg0.ts?Policy=p&Signature=s&Key-Pair-Id=k"
         );
-        assert_eq!(sign(playlist, "https://other/x.ts"), "https://other/x.ts");
+        assert_eq!(sign(playlist, "https://other/x.ts").unwrap(), "https://other/x.ts");
+        assert_eq!(
+            sign(playlist, "/sessions/x/audio/seg0.ts").unwrap(),
+            "https://cdn.loom.com/sessions/x/audio/seg0.ts?Policy=p&Signature=s&Key-Pair-Id=k"
+        );
+        assert_eq!(
+            sign(playlist, "../audio/seg0.ts").unwrap(),
+            "https://cdn.loom.com/sessions/x/audio/seg0.ts?Policy=p&Signature=s&Key-Pair-Id=k"
+        );
+        assert_eq!(
+            sign(playlist, "seg0.ts?token=own").unwrap(),
+            "https://cdn.loom.com/sessions/x/1080/seg0.ts?token=own"
+        );
+        // Cross-origin URLs must never inherit the signed query parameters.
+        assert_eq!(sign(playlist, "//other.example/x.ts").unwrap(), "https://other.example/x.ts");
+        assert_eq!(sign(playlist, "HTTPS://other.example/x.ts").unwrap(), "https://other.example/x.ts");
+        assert_eq!(
+            sign(playlist, "http://cdn.loom.com/sessions/x/seg0.ts").unwrap(),
+            "http://cdn.loom.com/sessions/x/seg0.ts"
+        );
+        assert_eq!(
+            sign("https://cdn.loom.com?Policy=p&Signature=s", "@evil.example/x").unwrap(),
+            "https://cdn.loom.com/@evil.example/x?Policy=p&Signature=s"
+        );
         let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg0.m4s\n#EXTINF:4,\nseg1.m4s\n#EXT-X-ENDLIST\n";
         assert_eq!(segment_uris(text), vec!["init.mp4", "seg0.m4s", "seg1.m4s"]);
+    }
+
+    #[test]
+    fn detects_mixed_encrypted_hls_playlists() {
+        assert!(!is_encrypted_hls("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg0.ts\n"));
+        assert!(is_encrypted_hls("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg0.ts\n"));
+        assert!(is_encrypted_hls(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg0.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\nseg1.ts\n"
+        ));
     }
 
     #[test]
