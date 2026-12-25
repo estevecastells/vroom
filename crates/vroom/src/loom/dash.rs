@@ -27,6 +27,8 @@ struct Template {
     duration: u64,
     /// Start time of each segment, from the SegmentTimeline.
     times: Vec<u64>,
+    /// End time of the last SegmentTimeline entry (start of the next `<S>` without `t`).
+    next_time: u64,
 }
 
 impl Rep {
@@ -39,7 +41,10 @@ impl Rep {
                 .replace("$Number$", &number.to_string())
                 .replace("$Time$", &time.to_string())
         };
-        let mut out = vec![fill(&tpl.init, 0, 0)];
+        let mut out = Vec::with_capacity(tpl.times.len() + usize::from(!tpl.init.is_empty()));
+        if !tpl.init.is_empty() {
+            out.push(fill(&tpl.init, 0, 0));
+        }
         out.extend(tpl.times.iter().enumerate().map(|(i, &time)| fill(&tpl.media, tpl.start_number + i as u64, time)));
         out
     }
@@ -123,6 +128,7 @@ pub fn parse(mpd: &str) -> Result<Vec<Rep>, String> {
                     timescale: attr(attrs, "timescale").and_then(|n| n.parse().ok()).unwrap_or(1),
                     duration: attr(attrs, "duration").and_then(|n| n.parse().ok()).unwrap_or(0),
                     times: Vec::new(),
+                    next_time: 0,
                 };
                 if tpl.media.contains('%') || tpl.init.contains('%') {
                     return Err(t("plantilla DASH no soportada"));
@@ -137,7 +143,9 @@ pub fn parse(mpd: &str) -> Result<Vec<Rep>, String> {
                         return Err(too_many());
                     }
                     hold(count as usize)?;
-                    tpl.times = (0..count as u64).map(|i| i * tpl.duration).collect();
+                    tpl.times = (0..count as u64)
+                        .map(|i| i.checked_mul(tpl.duration).ok_or_else(|| t("lista DASH no válida")))
+                        .collect::<Result<Vec<_>, _>>()?;
                 }
                 match current.as_mut() {
                     Some(rep) => rep.template = tpl,
@@ -150,10 +158,13 @@ pub fn parse(mpd: &str) -> Result<Vec<Rep>, String> {
                     None => set_tpl.get_or_insert_with(Template::default),
                 };
                 let d: u64 = attr(attrs, "d").and_then(|d| d.parse().ok()).ok_or_else(|| t("lista DASH no válida"))?;
-                let repeat: u64 = attr(attrs, "r").and_then(|r| r.parse().ok()).unwrap_or(0);
-                let mut time = match attr(attrs, "t").and_then(|t| t.parse().ok()) {
-                    Some(t) => t,
-                    None => tpl.times.last().map_or(0, |last| last + d),
+                let repeat: u64 = match attr(attrs, "r") {
+                    Some(r) => r.parse().map_err(|_| t("lista DASH no válida"))?,
+                    None => 0,
+                };
+                let mut time = match attr(attrs, "t") {
+                    Some(v) => v.parse().map_err(|_| t("lista DASH no válida"))?,
+                    None => tpl.next_time,
                 };
                 if repeat >= (MAX_SEGMENTS - tpl.times.len().min(MAX_SEGMENTS)) as u64 {
                     return Err(too_many());
@@ -163,6 +174,7 @@ pub fn parse(mpd: &str) -> Result<Vec<Rep>, String> {
                     tpl.times.push(time);
                     time = time.checked_add(d).ok_or_else(|| t("lista DASH no válida"))?;
                 }
+                tpl.next_time = time;
             }
             _ => {}
         }
@@ -290,5 +302,20 @@ mod tests {
             rep.repeat(6)
         );
         assert!(parse(&many).is_err());
+        // Overflow in duration * index and in SegmentTimeline without explicit `t`.
+        let mul_overflow = r#"<MPD mediaPresentationDuration="PT10S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate timescale="18446744073709551615" duration="18446744073709551615" media="$Time$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+        assert!(parse(mul_overflow).is_err());
+        let add_overflow = r#"<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate media="$Time$.m4s"><SegmentTimeline><S t="18446744073709551615" d="0"/><S d="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        assert!(parse(add_overflow).is_err());
+        // Negative/invalid repeat count must fail instead of silently truncating to 1 segment.
+        let neg_repeat = r#"<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate media="$Number$.m4s"><SegmentTimeline><S t="0" d="1000" r="-1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        assert!(parse(neg_repeat).is_err());
+    }
+
+    #[test]
+    fn timeline_advances_by_previous_duration_and_omits_empty_init() {
+        let mpd = r#"<MPD><Period><AdaptationSet mimeType="video/mp4"><Representation id="v"><SegmentTemplate media="$Time$.m4s"><SegmentTimeline><S t="0" d="4045000"/><S d="4053000"/><S d="1000000"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        let reps = parse(mpd).unwrap();
+        assert_eq!(reps[0].urls(), vec!["0.m4s", "4045000.m4s", "8098000.m4s"]);
     }
 }
